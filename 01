@@ -1,195 +1,685 @@
 import os
 import re
-import fitz  # PyMuPDF
-
+import json
+import fitz
 
 INPUT_FOLDER = "input"
 OUTPUT_FOLDER = "output"
 
+OUTPUT_RAW_JSON = "stair_estimator_data.json"
+OUTPUT_ESTIMATOR_JSON = "estimator_stair_template.json"
+OUTPUT_PDF = "combined_stair_estimator_pages.pdf"
 
-STAIR_KEYWORDS = [
-    "stair", "stairs", "staircase", "stairway",
-    "flight", "tread", "riser", "landing",
-    "stringer", "plate stringer", "sawtooth",
-    "handrail", "balustrade", "baluster",
-    "guardrail", "barrier", "nosing",
-    "grating", "void", "steel stair",
-    "timber tread", "glass balustrade",
+MAX_TEXT_LENGTH = 5000
+
+CORE_STAIR_KEYWORDS = [
+    "STAIR",
+    "STAIRS",
+    "STAIRCASE",
+    "STAIR DETAIL",
+    "STAIR DETAILS",
+    "STAIR SECTION",
+    "STAIR PLAN",
+    "STAIR ELEVATION",
+    "STRINGER",
+    "TREAD",
+    "TREADS",
+    "RISER",
+    "RISERS",
+    "LANDING",
+    "LANDINGS",
+    "HANDRAIL",
+    "HANDRAILS",
+    "BALUSTRADE",
+    "BALUSTRADING",
+    "VOID",
+]
+
+OBJECT_KEYWORDS = {
+    "stair": [
+        "STAIR", "STAIRS", "STAIRCASE", "STAIR DETAIL",
+        "STAIR DETAILS", "STAIR SECTION", "STAIR PLAN", "STAIR ELEVATION"
+    ],
+    "stringer": ["STRINGER", "STRINGERS", "STEEL STRINGER", "PLATE STRINGER"],
+    "tread": ["TREAD", "TREADS", "TIMBER TREAD", "SOLID TIMBER", "TIMBER TOPPING"],
+    "riser": ["RISER", "RISERS"],
+    "landing": ["LANDING", "LANDINGS"],
+    "handrail": ["HANDRAIL", "HANDRAILS"],
+    "balustrade": ["BALUSTRADE", "BALUSTRADING", "BALUSTRADE POSTS"],
+    "void_steel": ["VOID", "VOID STEEL", "AROUND VOID", "SUPPORT STEEL", "STEEL SUPPORT"],
+
+    # Các object phụ: chỉ được lấy nếu page đã có stair/void context
+    "glass": ["GLASS", "GLAZING", "TOUGHENED", "LAMINATED", "SGP"],
+    "mesh": ["MESH", "PERFORATED", "PERF", "PERFORATED METAL", "EXPANDED METAL"],
+    "timber": ["TIMBER", "SOLID TIMBER", "TIMBER VENEER", "VENEER", "YELLOWTONGUE"],
+    "structural_steel": [
+        "STRUCTURAL STEEL", "STEELWORK", "STEEL STRUCTURE",
+        "UB", "UC", "PFC", "SHS", "RHS", "CHS", "EA", "UA",
+        "PLATE STRINGER", "BASE PLATE", "CLEAT", "BRACKET",
+    ],
+    "finish": [
+        "POWDERCOAT", "POWDER COAT", "PAINT",
+        "GALVANISED", "GALVANIZED", "MATTE BLACK"
+    ],
+    "fixing_connection": [
+        "FIXING", "FIXINGS", "CONCEALED FIXINGS",
+        "CLEAT", "CLEATS", "BRACKET", "BRACKETS",
+        "BASE PLATE", "BOLT", "BOLTS", "ANCHOR", "ANCHORS",
+        "CONNECTION", "CONNECTIONS",
+    ],
+    "shop_drawing": [
+        "SHOP DRAWING", "SHOP DRAWINGS",
+        "SPECIALIST SUBCONTRACTOR",
+        "FINAL FIXING DETAILS", "FINAL FABRICATION",
+    ],
+    "compliance": [
+        "AS1428", "AS 1428", "AS1288", "AS 1288",
+        "AS1170", "AS 1170", "COMPLIANCE",
+        "LUMINANCE CONTRAST", "SLIP-RESISTANT", "SLIP RESISTANT",
+    ],
+    "lighting": ["LIGHTING", "UV GROW", "GROW LIGHT", "CONDUIT"],
+    "cladding_soffit": ["CLADDING", "SOFFIT", "UNDERSIDE OF STAIR"],
+}
+
+FALSE_POSITIVE_HINTS = [
+    "DOOR SCHEDULE",
+    "DOOR TYPE",
+    "LOOSE FURNITURE",
+    "TOILET",
+    "SANITARY",
+    "KITCHEN JOINERY",
+    "JOINERY NOTES",
+    "EQUIPMENT SCHEDULE",
+]
+
+ESTIMATOR_OBJECTS = [
+    "stringer",
+    "tread",
+    "riser",
+    "landing",
+    "handrail",
+    "balustrade",
+    "glass",
+    "mesh",
+    "timber",
+    "void_steel",
+    "structural_steel",
+    "finish",
+    "fixing_connection",
+    "shop_drawing",
+    "compliance",
+    "lighting",
+    "cladding_soffit",
 ]
 
 
-CATEGORY_KEYWORDS = {
-    "STAIR PLAN": ["plan", "floor plan", "level", "layout"],
-    "STAIR SECTION": ["section", "sec", "long section", "cross section"],
-    "STAIR DETAIL": ["detail", "typical detail", "connection", "fixing", "cleat", "bolt"],
-    "STAIR ELEVATION": ["elevation", "elev"],
-    "FINISHES / SCHEDULE": ["finish", "finishes", "schedule", "material", "paint", "powdercoat"],
-    "GENERAL NOTES": ["notes", "general notes", "specification", "requirements"],
-    "STRUCTURAL DETAIL": ["structural", "beam", "column", "plate", "weld", "bolt", "connection"],
-}
+def clean_text(text):
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def list_pdf_files(folder):
-    return [f for f in os.listdir(folder) if f.lower().endswith(".pdf")]
+def upper_text(text):
+    return clean_text(text).upper()
 
 
-def find_matched_keywords(text, keywords):
-    text_lower = text.lower()
-    return [kw for kw in keywords if kw.lower() in text_lower]
+def get_pdf_files():
+    if not os.path.exists(INPUT_FOLDER):
+        return []
 
-
-def classify_page(text):
-    text_lower = text.lower()
-    scores = {}
-
-    for category, keywords in CATEGORY_KEYWORDS.items():
-        score = 0
-        for kw in keywords:
-            if kw.lower() in text_lower:
-                score += 1
-        scores[category] = score
-
-    best_category = max(scores, key=scores.get)
-
-    if scores[best_category] == 0:
-        return "UNCLASSIFIED"
-
-    return best_category
-
-
-def extract_drawing_number(text):
-    patterns = [
-        r"\b[A-Z]{1,3}[- ]?\d{2,4}\b",
-        r"\b[A-Z]\d{3,4}\b",
-        r"\bT\d{2}\b",
-        r"\bS\d{3,4}\b",
-        r"\bA\d{3,4}\b",
+    return [
+        os.path.join(INPUT_FOLDER, file)
+        for file in os.listdir(INPUT_FOLDER)
+        if file.lower().endswith(".pdf")
     ]
 
-    matches = []
+
+def find_keywords(text_upper, keywords):
+    return [kw for kw in keywords if kw in text_upper]
+
+
+def detect_document_type(file_name, text_upper):
+    combined = file_name.upper() + " " + text_upper[:3000]
+
+    if any(x in combined for x in ["STRUCTURAL", "STEELWORK", "STEEL STRUCTURE", "SHS", "PFC", "UB", "UC"]):
+        return "structural"
+
+    if any(x in combined for x in ["FINISH SCHEDULE", "FINISHES", "MATERIAL SCHEDULE"]):
+        return "finish_schedule"
+
+    if any(x in combined for x in ["SPECIFICATION", "SPECIFICATIONS"]):
+        return "specification"
+
+    if any(x in combined for x in ["ARCHITECTURAL", "GENERAL ARRANGEMENT", "DETAIL", "SECTION", "ELEVATION"]):
+        return "architectural"
+
+    return "unknown"
+
+
+def detect_objects(text_upper):
+    detected = {}
+
+    for object_name, keywords in OBJECT_KEYWORDS.items():
+        matched = find_keywords(text_upper, keywords)
+        if matched:
+            detected[object_name] = matched
+
+    return detected
+
+
+def has_core_stair_context(text_upper, detected_objects):
+    core_hits = find_keywords(text_upper, CORE_STAIR_KEYWORDS)
+
+    core_objects = [
+        "stair",
+        "stringer",
+        "tread",
+        "riser",
+        "landing",
+        "handrail",
+        "balustrade",
+        "void_steel",
+    ]
+
+    has_core_object = any(obj in detected_objects for obj in core_objects)
+
+    return bool(core_hits or has_core_object), core_hits
+
+
+def is_relevant_page(text_upper, detected_objects):
+    false_hits = find_keywords(text_upper, FALSE_POSITIVE_HINTS)
+    has_context, core_hits = has_core_stair_context(text_upper, detected_objects)
+
+    # Loại bỏ page rác nếu không có stair/void context
+    if false_hits and not has_context:
+        return False, "false_positive_without_stair_context", core_hits, false_hits
+
+    # Chỉ lấy page nếu có stair/void context
+    if has_context:
+        return True, "stair_or_void_context", core_hits, false_hits
+
+    return False, "no_stair_context", core_hits, false_hits
+
+
+def detect_stair_names(text_upper):
+    names = set()
+
+    patterns = [
+        r"\bSTAIR\s*[A-Z0-9\-]+",
+        r"\bSTAIRS\s*[A-Z0-9\-]+",
+        r"\bSTAIRCASE\s*[A-Z0-9\-]+",
+        r"\bST\s*[-]?\s*[0-9]+",
+    ]
 
     for pattern in patterns:
-        found = re.findall(pattern, text)
-        matches.extend(found)
+        for match in re.findall(pattern, text_upper):
+            names.add(re.sub(r"\s+", " ", match).strip())
 
-    if matches:
-        return matches[0]
+    if not names and find_keywords(text_upper, CORE_STAIR_KEYWORDS):
+        names.add("UNSPECIFIED_STAIR")
 
-    return "Not found"
+    return sorted(names)
 
 
-def extract_possible_title(text):
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+def extract_dimensions(text):
+    text_upper = upper_text(text)
 
-    title_candidates = []
+    dimensions = {
+        "width_mm": [],
+        "height_mm": [],
+        "thickness_mm": [],
+        "length_mm": [],
+        "member_sizes": [],
+        "plate_sizes": [],
+    }
 
-    title_keywords = [
-        "stair", "stairs", "staircase",
-        "section", "detail", "plan",
-        "elevation", "schedule", "finish",
-        "void", "balustrade", "handrail"
+    patterns = {
+        "width_mm": [
+            r"(\d+(?:\.\d+)?)\s*MM\s*(?:WIDE|WIDTH)",
+            r"WIDTH\s*(?:OF)?\s*(\d+(?:\.\d+)?)\s*MM",
+        ],
+        "height_mm": [
+            r"(\d+(?:\.\d+)?)\s*MM\s*(?:HIGH|HEIGHT)",
+            r"HEIGHT\s*(?:OF)?\s*(\d+(?:\.\d+)?)\s*MM",
+        ],
+        "thickness_mm": [
+            r"(\d+(?:\.\d+)?)\s*MM\s*(?:THICK|THICKNESS)",
+            r"(\d+(?:\.\d+)?)\s*MM\s*THK",
+        ],
+        "length_mm": [
+            r"(\d+(?:\.\d+)?)\s*MM\s*(?:LONG|LENGTH)",
+            r"LENGTH\s*(?:OF)?\s*(\d+(?:\.\d+)?)\s*MM",
+        ],
+        "member_sizes": [
+            r"\b\d{2,4}\s*(?:UB|UC|PFC|SHS|RHS|CHS|EA|UA)\s*\d*\b",
+            r"\b(?:UB|UC|PFC|SHS|RHS|CHS|EA|UA)\s*\d{2,4}\b",
+            r"\b\d{2,4}X\d{2,4}X\d{1,3}\s*(?:SHS|RHS)?\b",
+        ],
+        "plate_sizes": [
+            r"\b\d+(?:\.\d+)?\s*MM\s*(?:PLATE|PL)\b",
+            r"\b\d+(?:\.\d+)?\s*PL\b",
+            r"\b\d+(?:\.\d+)?\s*MM\s*X\s*\d+(?:\.\d+)?\s*MM\b",
+        ],
+    }
+
+    for key, pattern_list in patterns.items():
+        for pattern in pattern_list:
+            for match in re.findall(pattern, text_upper):
+                if isinstance(match, tuple):
+                    match = " ".join(match)
+                if str(match).strip():
+                    dimensions[key].append(str(match).strip())
+
+    return dimensions
+
+
+def extract_quantities(text):
+    text_upper = upper_text(text)
+
+    quantities = {
+        "number_of_treads": [],
+        "number_of_risers": [],
+        "number_of_flights": [],
+        "number_of_landings": [],
+        "general_qty": [],
+    }
+
+    patterns = {
+        "number_of_treads": [
+            r"(\d+)\s*(?:NO\.?|NUMBER OF)?\s*TREADS",
+            r"TREADS\s*[:\-]?\s*(\d+)",
+        ],
+        "number_of_risers": [
+            r"(\d+)\s*(?:NO\.?|NUMBER OF)?\s*RISERS",
+            r"RISERS\s*[:\-]?\s*(\d+)",
+        ],
+        "number_of_flights": [
+            r"(\d+)\s*(?:NO\.?|NUMBER OF)?\s*FLIGHTS",
+        ],
+        "number_of_landings": [
+            r"(\d+)\s*(?:NO\.?|NUMBER OF)?\s*LANDINGS",
+        ],
+        "general_qty": [
+            r"(\d+)\s*NO\.?",
+            r"QTY\s*[:\-]?\s*(\d+)",
+        ],
+    }
+
+    for key, pattern_list in patterns.items():
+        for pattern in pattern_list:
+            for match in re.findall(pattern, text_upper):
+                quantities[key].append(str(match).strip())
+
+    return quantities
+
+
+def create_field():
+    return {
+        "value": None,
+        "status": "not_found",
+        "source": [],
+        "confidence": "low",
+    }
+
+
+def create_source(file_name, document_type, page_number, page_id, text):
+    return {
+        "source_file": file_name,
+        "document_type": document_type,
+        "page_number": page_number,
+        "page_id": page_id,
+        "text_excerpt": text[:1200],
+    }
+
+
+def create_estimator_stair(stair_id):
+    return {
+        "stair_id": stair_id,
+        "levels": create_field(),
+        "location": create_field(),
+        "width_mm": create_field(),
+        "overall_height_mm": create_field(),
+        "going_mm": create_field(),
+        "rise_mm": create_field(),
+        "number_of_treads": create_field(),
+        "number_of_risers": create_field(),
+        "flights": create_field(),
+        "landings": [],
+        "stringers": [],
+        "treads": [],
+        "risers": [],
+        "handrails": [],
+        "balustrades": [],
+        "glass": [],
+        "mesh": [],
+        "timber": [],
+        "steel_members": [],
+        "connections": [],
+        "surface_finish": [],
+        "shop_drawing_requirements": [],
+        "compliance_notes": [],
+        "void_support_steel": [],
+        "lighting": [],
+        "cladding_soffit": [],
+        "estimated_paint_area_m2": create_field(),
+        "estimated_weight_kg": create_field(),
+        "bolt_schedule": [],
+        "weld_schedule": [],
+        "missing_information": [],
+        "source_pages": [],
+    }
+
+
+def add_object_item(stair, object_name, source, matched_keywords, dimensions, quantities):
+    item = {
+        "type": None,
+        "size": None,
+        "qty": None,
+        "length_mm": None,
+        "width_mm": None,
+        "height_mm": None,
+        "thickness_mm": None,
+        "weight_kg": None,
+        "area_m2": None,
+        "matched_keywords": matched_keywords,
+        "dimensions_found": dimensions,
+        "quantities_found": quantities,
+        "source": [source],
+        "status": "evidence_found_review_required",
+    }
+
+    mapping = {
+        "stringer": "stringers",
+        "tread": "treads",
+        "riser": "risers",
+        "landing": "landings",
+        "handrail": "handrails",
+        "balustrade": "balustrades",
+        "glass": "glass",
+        "mesh": "mesh",
+        "timber": "timber",
+        "structural_steel": "steel_members",
+        "fixing_connection": "connections",
+        "finish": "surface_finish",
+        "shop_drawing": "shop_drawing_requirements",
+        "compliance": "compliance_notes",
+        "void_steel": "void_support_steel",
+        "lighting": "lighting",
+        "cladding_soffit": "cladding_soffit",
+    }
+
+    target = mapping.get(object_name)
+
+    if target:
+        stair[target].append(item)
+
+
+def build_raw_scan_and_estimator(pdf_files):
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+    combined_pdf = fitz.open()
+
+    raw_data = {
+        "scan_summary": {
+            "total_pdf_files": len(pdf_files),
+            "total_pages_scanned": 0,
+            "total_relevant_pages": 0,
+        },
+        "documents": [],
+        "all_relevant_pages": [],
+    }
+
+    estimator_data = {
+        "project": {
+            "name": None,
+            "status": "generated_from_pdf_text",
+            "note": "Estimator JSON template. Values require AI/human review.",
+        },
+        "stairs": {},
+        "global_void_support_steel": [],
+        "global_steel_members": [],
+        "global_materials": [],
+        "global_finishes": [],
+    }
+
+    seen_pages = set()
+
+    for pdf_path in pdf_files:
+        file_name = os.path.basename(pdf_path)
+        print(f"Scanning: {file_name}")
+
+        try:
+            doc = fitz.open(pdf_path)
+        except Exception as e:
+            raw_data["documents"].append({"file_name": file_name, "error": str(e)})
+            continue
+
+        first_text = doc.load_page(0).get_text() if doc.page_count > 0 else ""
+        document_type = detect_document_type(file_name, upper_text(first_text))
+
+        document_record = {
+            "file_name": file_name,
+            "document_type": document_type,
+            "total_pages": doc.page_count,
+            "relevant_pages": [],
+        }
+
+        for page_index in range(doc.page_count):
+            raw_data["scan_summary"]["total_pages_scanned"] += 1
+
+            page = doc.load_page(page_index)
+            raw_text = page.get_text()
+            text = clean_text(raw_text)
+            text_upper = upper_text(raw_text)
+
+            detected_objects = detect_objects(text_upper)
+
+            is_relevant, reason, core_hits, false_hits = is_relevant_page(
+                text_upper,
+                detected_objects,
+            )
+
+            if not is_relevant:
+                continue
+
+            page_number = page_index + 1
+            page_id = f"{file_name}__page_{page_number}"
+
+            if page_id in seen_pages:
+                continue
+
+            seen_pages.add(page_id)
+
+            raw_data["scan_summary"]["total_relevant_pages"] += 1
+            document_record["relevant_pages"].append(page_number)
+
+            combined_pdf.insert_pdf(doc, from_page=page_index, to_page=page_index)
+
+            stair_names = detect_stair_names(text_upper)
+
+            if not stair_names:
+                stair_names = ["GLOBAL_STAIR_RELATED"]
+
+            dimensions = extract_dimensions(text)
+            quantities = extract_quantities(text)
+
+            page_record = {
+                "id": page_id,
+                "source_file": file_name,
+                "document_type": document_type,
+                "page_number": page_number,
+                "relevance_reason": reason,
+                "core_stair_keywords_found": core_hits,
+                "false_positive_hints": false_hits,
+                "stair_names_found": stair_names,
+                "detected_objects": detected_objects,
+                "dimensions_found": dimensions,
+                "quantities_found": quantities,
+                "text": text[:MAX_TEXT_LENGTH] if text else "[No extractable text]",
+            }
+
+            raw_data["all_relevant_pages"].append(page_record)
+
+            source = create_source(file_name, document_type, page_number, page_id, text)
+
+            for stair_name in stair_names:
+                if stair_name not in estimator_data["stairs"]:
+                    estimator_data["stairs"][stair_name] = create_estimator_stair(stair_name)
+
+                stair = estimator_data["stairs"][stair_name]
+                stair["source_pages"].append(source)
+
+                for object_name, matched_keywords in detected_objects.items():
+                    if object_name == "stair":
+                        continue
+
+                    add_object_item(
+                        stair=stair,
+                        object_name=object_name,
+                        source=source,
+                        matched_keywords=matched_keywords,
+                        dimensions=dimensions,
+                        quantities=quantities,
+                    )
+
+                if quantities["number_of_treads"] and stair["number_of_treads"]["status"] == "not_found":
+                    stair["number_of_treads"] = {
+                        "value": quantities["number_of_treads"][0],
+                        "status": "found_review_required",
+                        "source": [source],
+                        "confidence": "medium",
+                    }
+
+                if quantities["number_of_risers"] and stair["number_of_risers"]["status"] == "not_found":
+                    stair["number_of_risers"] = {
+                        "value": quantities["number_of_risers"][0],
+                        "status": "found_review_required",
+                        "source": [source],
+                        "confidence": "medium",
+                    }
+
+                if dimensions["width_mm"] and stair["width_mm"]["status"] == "not_found":
+                    stair["width_mm"] = {
+                        "value": dimensions["width_mm"][0],
+                        "status": "found_review_required",
+                        "source": [source],
+                        "confidence": "medium",
+                    }
+
+            if "void_steel" in detected_objects:
+                estimator_data["global_void_support_steel"].append(page_record)
+
+            if "structural_steel" in detected_objects:
+                estimator_data["global_steel_members"].append(page_record)
+
+            if any(x in detected_objects for x in ["timber", "glass", "mesh"]):
+                estimator_data["global_materials"].append(page_record)
+
+            if "finish" in detected_objects:
+                estimator_data["global_finishes"].append(page_record)
+
+        doc.close()
+        raw_data["documents"].append(document_record)
+
+    return raw_data, estimator_data, combined_pdf
+
+
+def add_missing_information(estimator_data):
+    required_fields = [
+        "width_mm",
+        "overall_height_mm",
+        "going_mm",
+        "rise_mm",
+        "number_of_treads",
+        "number_of_risers",
     ]
 
-    for line in lines:
-        line_lower = line.lower()
+    required_lists = [
+        "stringers",
+        "treads",
+        "handrails",
+        "balustrades",
+        "steel_members",
+        "connections",
+        "surface_finish",
+    ]
 
-        if any(kw in line_lower for kw in title_keywords):
-            if len(line) <= 120:
-                title_candidates.append(line)
+    for stair in estimator_data["stairs"].values():
+        for field in required_fields:
+            if stair[field]["status"] == "not_found":
+                stair["missing_information"].append({
+                    "item": field,
+                    "reason": "Not found in extracted PDF text",
+                    "action": "Check drawing manually or use AI Vision/OCR",
+                })
 
-    if title_candidates:
-        return title_candidates[0]
+        for list_name in required_lists:
+            if not stair[list_name]:
+                stair["missing_information"].append({
+                    "item": list_name,
+                    "reason": "No evidence found in extracted PDF text",
+                    "action": "Clarification or manual takeoff required",
+                })
 
-    return "Not found"
 
+def save_outputs(raw_data, estimator_data, combined_pdf):
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
-def read_pdf_stair_analysis(pdf_path):
-    doc = fitz.open(pdf_path)
-    report = []
-    matched_pages = 0
+    add_missing_information(estimator_data)
 
-    report.append("===== AI TENDER READER - STAIR ANALYSIS REPORT =====")
-    report.append(f"PDF File: {os.path.basename(pdf_path)}")
-    report.append(f"Total Pages: {len(doc)}")
-    report.append("")
+    raw_json_path = os.path.join(OUTPUT_FOLDER, OUTPUT_RAW_JSON)
+    estimator_json_path = os.path.join(OUTPUT_FOLDER, OUTPUT_ESTIMATOR_JSON)
+    pdf_path = os.path.join(OUTPUT_FOLDER, OUTPUT_PDF)
 
-    for page_number in range(len(doc)):
-        page = doc[page_number]
-        text = page.get_text()
+    with open(raw_json_path, "w", encoding="utf-8") as f:
+        json.dump(raw_data, f, indent=2, ensure_ascii=False)
 
-        matched_keywords = find_matched_keywords(text, STAIR_KEYWORDS)
+    with open(estimator_json_path, "w", encoding="utf-8") as f:
+        json.dump(estimator_data, f, indent=2, ensure_ascii=False)
 
-        if matched_keywords:
-            matched_pages += 1
+    if raw_data["scan_summary"]["total_relevant_pages"] > 0:
+        combined_pdf.save(pdf_path)
+        combined_pdf.close()
+    else:
+        combined_pdf.close()
+        pdf_path = None
 
-            category = classify_page(text)
-            drawing_number = extract_drawing_number(text)
-            drawing_title = extract_possible_title(text)
-
-            report.append("=" * 90)
-            report.append(f"PAGE {page_number + 1}")
-            report.append("=" * 90)
-            report.append(f"Drawing Number : {drawing_number}")
-            report.append(f"Drawing Title  : {drawing_title}")
-            report.append(f"Category       : {category}")
-            report.append(f"Keywords       : {', '.join(matched_keywords)}")
-            report.append("-" * 90)
-            report.append(text if text.strip() else "[NO TEXT FOUND ON THIS PAGE]")
-            report.append("")
-
-    doc.close()
-
-    if matched_pages == 0:
-        report.append("No stair-related pages found.")
-
-    report.append("")
-    report.append("===== SUMMARY =====")
-    report.append(f"Total stair-related pages found: {matched_pages}")
-
-    return "\n".join(report)
+    return raw_json_path, estimator_json_path, pdf_path
 
 
 def main():
-    print("===== AI Tender Reader =====\n")
+    print("===== Refined Estimator Stair JSON Builder =====")
 
-    os.makedirs(INPUT_FOLDER, exist_ok=True)
-    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-
-    pdf_files = list_pdf_files(INPUT_FOLDER)
+    pdf_files = get_pdf_files()
 
     if not pdf_files:
         print("No PDF files found in input folder.")
-        print("Please put your PDF into the input folder.")
         return
 
-    print("Available PDF files:\n")
+    print("\nPDF files found:")
+    for pdf in pdf_files:
+        print(f"- {os.path.basename(pdf)}")
 
-    for i, file in enumerate(pdf_files, start=1):
-        print(f"{i}. {file}")
+    print("")
 
-    selected = input("\nSelect PDF number: ")
+    raw_data, estimator_data, combined_pdf = build_raw_scan_and_estimator(pdf_files)
+    raw_json_path, estimator_json_path, pdf_path = save_outputs(
+        raw_data,
+        estimator_data,
+        combined_pdf,
+    )
 
-    try:
-        selected_index = int(selected) - 1
-        pdf_file = pdf_files[selected_index]
-    except:
-        print("Invalid selection.")
-        return
+    print("\nDone.")
+    print(f"Raw scan JSON saved to: {raw_json_path}")
+    print(f"Estimator JSON saved to: {estimator_json_path}")
 
-    pdf_path = os.path.join(INPUT_FOLDER, pdf_file)
+    if pdf_path:
+        print(f"Combined PDF saved to: {pdf_path}")
+    else:
+        print("No combined PDF created.")
 
-    print(f"\nAnalysing stair-related pages from: {pdf_file}")
-    print("Please wait...\n")
-
-    report = read_pdf_stair_analysis(pdf_path)
-
-    output_file = os.path.join(OUTPUT_FOLDER, "stair_analysis_report.txt")
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write(report)
-
-    print("Done.")
-    print(f"Report saved to: {output_file}")
+    print("")
+    print(f"Total pages scanned: {raw_data['scan_summary']['total_pages_scanned']}")
+    print(f"Relevant pages found: {raw_data['scan_summary']['total_relevant_pages']}")
+    print(f"Stair objects found: {len(estimator_data['stairs'])}")
 
 
 if __name__ == "__main__":
